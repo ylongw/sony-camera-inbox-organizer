@@ -13,5 +13,10 @@ services:
     volumes:
       - "${CONFIG_DIR:-./runtime/config}:/config"
       - "${MEDIA_ROOT:-./runtime/data}:/data"
+    # Optional: enable Intel QuickSync/VAAPI hardware acceleration on Linux NAS hosts
+    # devices:
+    #   - /dev/dri/renderD128:/dev/dri/renderD128
+    # group_add:
+    #   - "${RENDER_GID:-105}"
     security_opt:
       - no-new-privileges:true

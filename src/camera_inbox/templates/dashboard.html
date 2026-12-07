@@ -6,43 +6,81 @@
     <h1>转换任务</h1>
     <p class="path">{{ config.paths.input }} → {{ config.paths.output }}</p>
   </div>
-  <button class="button primary" id="scan-now" type="button">
-    <span aria-hidden="true">▶</span><span>立即扫描</span>
-  </button>
+  <div class="head-actions">
+    <button class="button primary" id="scan-now" type="button">
+      <span aria-hidden="true">▶</span><span>立即扫描</span>
+    </button>
+  </div>
 </section>
 
 <section class="status-grid" aria-label="运行状态">
   <div class="metric">
-    <span class="metric-label">Worker</span>
+    <span class="metric-label">Worker / 监听</span>
     <strong id="worker-state" class="state state-{{ worker.state }}">{{ worker.state }}</strong>
+    <span class="metric-sub" id="watch-mode">{{ "inotify + 轮询" if worker.inotify_active else "轮询模式" }}</span>
   </div>
   <div class="metric">
-    <span class="metric-label">自动扫描</span>
-    <strong id="automatic-state">{{ "开启" if config.automation.enabled else "关闭" }}</strong>
+    <span class="metric-label">视频加速</span>
+    <strong id="hwaccel-state">{{ "VAAPI 核显" if worker.hwaccel.active == "vaapi" else "CPU 软编" }}</strong>
+    <span class="metric-sub" id="hwaccel-detail" title="{{ worker.hwaccel.driver or worker.hwaccel.detail }}">{{ worker.hwaccel.driver or worker.hwaccel.detail }}</span>
   </div>
   <div class="metric">
-    <span class="metric-label">最近扫描</span>
-    <strong id="last-scan">{{ worker.last_scan_at or "尚未运行" }}</strong>
+    <span class="metric-label">收件箱 / 磁盘</span>
+    <strong id="inbox-health" class="{% if worker.inbox_stuck_count > 0 or worker.disk_low %}state-error{% else %}state-idle{% endif %}">
+      {% if worker.inbox_stuck_count > 0 %}滞留 {{ worker.inbox_stuck_count }} 项{% elif worker.inbox_waiting_count > 0 %}传输等待 {{ worker.inbox_waiting_count }} 项{% else %}清空正常{% endif %}
+    </strong>
+    <span class="metric-sub" id="disk-free">剩余 {{ "%.1f"|format(worker.disk_free_gb) if worker.disk_free_gb is not none else "-" }} GiB</span>
   </div>
   <div class="metric">
-    <span class="metric-label">当前文件</span>
-    <strong id="current-file" title="{{ worker.current_file or '' }}">{{ worker.current_file or "无" }}</strong>
+    <span class="metric-label">当前文件 / 吞吐</span>
+    <strong id="current-file" title="{{ worker.current_file or '' }}">{{ worker.current_file or "空闲" }}</strong>
+    <span class="metric-sub" id="perf-summary">
+      常规近20均值 {{ "%.0fms"|format(metrics.regular_recent20_avg_seconds * 1000) if metrics.regular_recent20_avg_seconds is not none else "-" }} · 累计 {{ metrics.total_jobs }}
+    </span>
   </div>
 </section>
 
-<div id="runtime-error" class="notice error {% if not worker.last_error %}hidden{% endif %}">
+<section id="stuck-panel" class="alert-panel {% if not worker.inbox_stuck_files %}hidden{% endif %}">
+  <div class="alert-head">
+    <div>
+      <strong>收件箱滞留异常（<span id="stuck-count">{{ worker.inbox_stuck_count }}</span> 个文件未入相册）</strong>
+      <span class="alert-sub">滞留告警不会被后续成功任务覆盖，处理完成后自动消除</span>
+    </div>
+    <button class="button danger-outline" id="retry-all-failed" type="button">全部重试</button>
+  </div>
+  <div id="stuck-list" class="stuck-list"></div>
+</section>
+
+<section id="waiting-panel" class="alert-panel waiting {% if not worker.inbox_waiting_files %}hidden{% endif %}">
+  <div class="alert-head">
+    <strong>等待 FTP 传输完成（<span id="waiting-count">{{ worker.inbox_waiting_count }}</span> 个文件）</strong>
+    <span class="alert-sub">检测到结构尚不完整，正按指数退避等待相机传完，避免误报失败</span>
+  </div>
+  <div id="waiting-list" class="stuck-list"></div>
+</section>
+
+<div id="runtime-error" class="notice error {% if not worker.last_error or worker.inbox_stuck_files %}hidden{% endif %}">
   {{ worker.last_error or "" }}
 </div>
 
 <section class="section-head">
-  <h2>最近任务</h2>
+  <div class="filter-bar" role="tablist" aria-label="任务筛选">
+    <h2>最近任务</h2>
+    <div class="pills">
+      <button class="pill active" data-filter="all" type="button">全部</button>
+      <button class="pill" data-filter="failed" type="button">失败</button>
+      <button class="pill" data-filter="live" type="button">实况图</button>
+      <button class="pill" data-filter="succeeded" type="button">成功</button>
+      <button class="pill" data-filter="duplicate" type="button">重复</button>
+    </div>
+  </div>
   <button class="icon-button" id="refresh-jobs" type="button" title="刷新任务" aria-label="刷新任务">↻</button>
 </section>
 <div class="table-wrap">
   <table>
     <thead>
       <tr>
-        <th>状态</th><th>源文件</th><th>标记</th><th>耗时</th><th>完成时间</th><th></th>
+        <th>状态</th><th>源文件</th><th>大小</th><th>标记</th><th>耗时</th><th>完成时间</th><th></th>
       </tr>
     </thead>
     <tbody id="jobs-body">
@@ -50,20 +88,21 @@
       <tr>
         <td><span class="badge badge-{{ job.status }}">{{ job.status }}</span></td>
         <td class="file-cell" title="{{ job.source_path }}">{{ job.source_path }}</td>
+        <td>{{ "%.1fM"|format(job.file_size / 1048576) if job.file_size else "-" }}</td>
         <td>{{ job.marks }}</td>
-        <td>{{ "%.1fs"|format(job.elapsed_seconds) if job.elapsed_seconds is not none else "-" }}</td>
+        <td>{{ "%.2fs"|format(job.elapsed_seconds) if job.elapsed_seconds is not none else "-" }}</td>
         <td>{{ job.finished_at or job.started_at or "-" }}</td>
         <td>
           {% if job.status == "failed" %}
-          <button class="icon-button retry-job" data-job-id="{{ job.id }}" title="重试" aria-label="重试">↻</button>
+          <button class="icon-button retry-job" data-job-id="{{ job.id }}" title="精准重试该任务" aria-label="重试">↻</button>
           {% endif %}
         </td>
       </tr>
       {% if job.error or job.message %}
-      <tr class="detail-row"><td></td><td colspan="5">{{ job.error or job.message }}</td></tr>
+      <tr class="detail-row"><td></td><td colspan="6">{{ job.error or job.message }}</td></tr>
       {% endif %}
       {% else %}
-      <tr><td class="empty" colspan="6">暂无任务</td></tr>
+      <tr><td class="empty" colspan="7">暂无任务</td></tr>
       {% endfor %}
     </tbody>
   </table>

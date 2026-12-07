@@ -1,10 +1,11 @@
-ARG BASE_IMAGE=python:3.12-slim-bookworm
+ARG BASE_IMAGE=python:3.12-slim-trixie
 FROM ${BASE_IMAGE}
 
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0
 ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG DEBIAN_MIRROR=
 LABEL org.opencontainers.image.title="Sony Camera Inbox Organizer" \
-      org.opencontainers.image.description="Camera media organizer with Sony Shot Mark to Live Photo conversion" \
+      org.opencontainers.image.description="High-speed camera media organizer with VAAPI-accelerated Sony Shot Mark to Live Photo conversion" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="MIT"
 
@@ -15,12 +16,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STATE_PATH=/config/state.sqlite \
     PORT=8080
 
-RUN apt-get update \
+RUN if [ -n "${DEBIAN_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${DEBIAN_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi \
+    && VA_PKGS="" \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then VA_PKGS="intel-media-va-driver vainfo"; fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         ffmpeg \
         libimage-exiftool-perl \
         tini \
+        ${VA_PKGS} \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -22,6 +22,12 @@ class PathsConfig(StrictModel):
     staging: Path = Path("/data/PhotoInbox/.staging/sony-camera")
     retention: Path = Path("/data/PhotoInbox/.retention/shotmark-originals")
     duplicates: Path = Path("/data/PhotoInbox/.duplicates/sony-camera")
+    quarantine: Path | None = None
+
+    def effective_quarantine(self) -> Path:
+        if self.quarantine is not None:
+            return self.quarantine
+        return self.duplicates.parent.parent / ".quarantine" / self.input.name
 
 
 class AutomationConfig(StrictModel):
@@ -30,6 +36,10 @@ class AutomationConfig(StrictModel):
     poll_seconds: float = Field(default=2.0, ge=0.5, le=3600)
     stable_cycles: int = Field(default=3, ge=1, le=100)
     minimum_age_seconds: float = Field(default=4.0, ge=0, le=86400)
+    use_inotify: bool = True
+    max_workers: int = Field(default=2, ge=1, le=8)
+    incomplete_timeout_seconds: float = Field(default=900.0, ge=5.0, le=86400.0)
+    min_free_gb: float = Field(default=2.0, ge=0.0, le=1000.0)
 
 
 class OrganizationConfig(StrictModel):
@@ -49,6 +59,10 @@ class LivePhotoConfig(StrictModel):
     ] = "veryfast"
     video_threads: int = Field(default=2, ge=1, le=32)
     audio_bitrate: str = "192k"
+    hwaccel: Literal["auto", "vaapi", "none"] = "auto"
+    vaapi_device: str = "/dev/dri/renderD128"
+    max_parallel_marks: int = Field(default=3, ge=1, le=8)
+    strict_decode_verify: bool = False
 
 
 class OriginalsConfig(StrictModel):
@@ -58,6 +72,8 @@ class OriginalsConfig(StrictModel):
 
 class HooksConfig(StrictModel):
     after_publish: list[str] = Field(default_factory=list)
+    on_failure: list[str] = Field(default_factory=list)
+    failure_webhook_url: str = ""
     timeout_seconds: int = Field(default=60, ge=1, le=3600)
 
 
@@ -79,11 +95,13 @@ class AppConfig(StrictModel):
             self.paths.retention,
             self.paths.duplicates,
         ]
+        if self.paths.quarantine is not None:
+            paths.append(self.paths.quarantine)
         normalized = [path.expanduser().resolve(strict=False) for path in paths]
         if len(set(normalized)) != len(normalized):
-            raise ValueError("input, output, staging, and retention paths must differ")
-        input_path, output_path, staging_path, retention_path, duplicates_path = normalized
-        for managed in (output_path, staging_path, retention_path, duplicates_path):
+            raise ValueError("input, output, staging, retention, and duplicates paths must differ")
+        input_path = normalized[0]
+        for managed in normalized[1:]:
             if managed.is_relative_to(input_path):
                 raise ValueError("managed output directories cannot be inside input")
         if not self.organization.date_pattern or ".." in self.organization.date_pattern:
@@ -107,6 +125,8 @@ class ConfigStore:
         self.path = path
         self.lock_path = path.with_suffix(path.suffix + ".lock")
         self._thread_lock = threading.RLock()
+        self._cache_stat: tuple[int, int] | None = None
+        self._cached_config: AppConfig | None = None
 
     def ensure(self) -> AppConfig:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,10 +136,28 @@ class ConfigStore:
 
     def load(self) -> AppConfig:
         with self._thread_lock:
+            try:
+                st = self.path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                if self._cached_config is not None and self._cache_stat == sig:
+                    return self._cached_config
+            except OSError:
+                sig = None
             yaml = YAML(typ="safe")
             with self._file_lock(shared=True):
-                document = yaml.load(self.path.read_text(encoding="utf-8")) or {}
-            return AppConfig.model_validate(document)
+                raw = self.path.read_text(encoding="utf-8")
+                st = self.path.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+            document = yaml.load(raw) or {}
+            config = AppConfig.model_validate(document)
+            self._cache_stat = sig
+            self._cached_config = config
+            return config
+
+    def invalidate_cache(self) -> None:
+        with self._thread_lock:
+            self._cache_stat = None
+            self._cached_config = None
 
     def read_raw(self) -> str:
         with self._thread_lock, self._file_lock(shared=True):
@@ -129,6 +167,7 @@ class ConfigStore:
         yaml = YAML(typ="safe")
         config = AppConfig.model_validate(yaml.load(value) or {})
         self._atomic_write(value if value.endswith("\n") else value + "\n")
+        self.invalidate_cache()
         return config
 
     def save(self, config: AppConfig) -> None:
@@ -141,10 +180,14 @@ class ConfigStore:
                     document = yaml.load(self.path.read_text(encoding="utf-8")) or {}
             else:
                 document = {}
-            _merge_document(document, config.model_dump(mode="json"))
+            dumped = config.model_dump(mode="json")
+            if dumped.get("paths", {}).get("quarantine") is None:
+                dumped["paths"].pop("quarantine", None)
+            _merge_document(document, dumped)
             output = io.StringIO()
             yaml.dump(document, output)
             self._atomic_write(output.getvalue())
+            self.invalidate_cache()
 
     def _atomic_write(self, value: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

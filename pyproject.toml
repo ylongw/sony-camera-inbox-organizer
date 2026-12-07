@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sony-camera-inbox-organizer"
-version = "0.1.0"
-description = "Convert Sony Shot Mark clips into Apple-compatible Live Photo pairs"
+version = "0.2.0"
+description = "High-speed camera media organizer with VAAPI-accelerated Sony Shot Mark to Apple Live Photo conversion"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
@@ -23,7 +23,7 @@ dependencies = [
 test = ["httpx>=0.28,<1", "pytest>=8,<9"]
 
 [project.scripts]
-sony-camera-inbox = "camera_inbox.app:main"
+sony-camera-inbox = "camera_inbox.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/camera_inbox"]

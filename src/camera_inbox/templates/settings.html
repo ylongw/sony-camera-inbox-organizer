@@ -2,13 +2,14 @@
 {% block title %}设置 · Sony Camera Inbox Organizer{% endblock %}
 {% block content %}
 <section class="page-head">
-  <div><h1>设置</h1><p class="path">所有修改写入同一份 YAML</p></div>
+  <div><h1>设置</h1><p class="path">所有修改原子写入同一份 YAML，立即生效</p></div>
 </section>
 {% if request.query_params.get('saved') %}<div class="notice success">配置已保存</div>{% endif %}
 {% if error %}<div class="notice error">{{ error }}</div>{% endif %}
 {% for item in path_errors %}<div class="notice warning">{{ item }}</div>{% endfor %}
 
 <form class="settings-form" method="post" action="/settings">
+  <input type="hidden" name="settings_v2" value="1">
   <fieldset>
     <legend>目录</legend>
     <label>输入目录<input name="input_path" value="{{ form_config.paths.input }}" required></label>
@@ -16,51 +17,66 @@
     <label>暂存目录<input name="staging_path" value="{{ form_config.paths.staging }}" required></label>
     <label>原片保留目录<input name="retention_path" value="{{ form_config.paths.retention }}" required></label>
     <label>重复文件目录<input name="duplicates_path" value="{{ form_config.paths.duplicates }}" required></label>
+    <label>隔离区目录（可选，留空自动使用默认 .quarantine）<input name="quarantine_path" value="{{ form_config.paths.quarantine or '' }}" placeholder="{{ form_config.paths.effective_quarantine() }}"></label>
   </fieldset>
 
   <fieldset>
-    <legend>扫描</legend>
+    <legend>扫描与稳定性</legend>
     <label class="toggle"><input type="checkbox" name="automatic_enabled" {% if form_config.automation.enabled %}checked{% endif %}><span>自动扫描</span></label>
+    <label class="toggle"><input type="checkbox" name="use_inotify" {% if form_config.automation.use_inotify %}checked{% endif %}><span>启用 Linux inotify 事件驱动监听</span></label>
     <label class="toggle"><input type="checkbox" name="recursive" {% if form_config.automation.recursive %}checked{% endif %}><span>递归子目录</span></label>
     <div class="field-grid">
       <label>轮询间隔（秒）<input type="number" step="0.5" min="0.5" name="poll_seconds" value="{{ form_config.automation.poll_seconds }}"></label>
       <label>稳定检测次数<input type="number" min="1" name="stable_cycles" value="{{ form_config.automation.stable_cycles }}"></label>
       <label>最小文件年龄（秒）<input type="number" step="0.5" min="0" name="minimum_age_seconds" value="{{ form_config.automation.minimum_age_seconds }}"></label>
+      <label>并发处理线程数<input type="number" min="1" max="8" name="max_workers" value="{{ form_config.automation.max_workers }}"></label>
+      <label>残缺传输等待超时（秒）<input type="number" min="5" max="86400" name="incomplete_timeout_seconds" value="{{ form_config.automation.incomplete_timeout_seconds }}"></label>
+      <label>磁盘余量保护阈值（GiB）<input type="number" step="0.5" min="0" name="min_free_gb" value="{{ form_config.automation.min_free_gb }}"></label>
     </div>
   </fieldset>
 
   <fieldset>
-    <legend>输出</legend>
+    <legend>输出与硬件加速</legend>
     <label class="toggle"><input type="checkbox" name="organize_regular_media" {% if form_config.organization.organize_regular_media %}checked{% endif %}><span>分拣普通照片和视频</span></label>
-    <label class="toggle"><input type="checkbox" name="live_photo_enabled" {% if form_config.live_photo.enabled %}checked{% endif %}><span>转换 Shot Mark 视频</span></label>
+    <label class="toggle"><input type="checkbox" name="live_photo_enabled" {% if form_config.live_photo.enabled %}checked{% endif %}><span>转换 Shot Mark 视频为实况图</span></label>
     <label class="toggle"><input type="checkbox" name="sort_by_capture_date" {% if form_config.organization.sort_by_capture_date %}checked{% endif %}><span>按拍摄日期分拣</span></label>
+    <label class="toggle"><input type="checkbox" name="strict_decode_verify" {% if form_config.live_photo.strict_decode_verify %}checked{% endif %}><span>严格全帧软解校验（关闭则使用高速容器+包级校验）</span></label>
     <label>日期目录格式<input name="date_pattern" value="{{ form_config.organization.date_pattern }}"></label>
     <div class="field-grid">
+      <label>硬件加速<select name="hwaccel">
+        <option value="auto" {% if form_config.live_photo.hwaccel == 'auto' %}selected{% endif %}>自动（VAAPI 优先，失败自动回退软编）</option>
+        <option value="vaapi" {% if form_config.live_photo.hwaccel == 'vaapi' %}selected{% endif %}>强制尝试 VAAPI</option>
+        <option value="none" {% if form_config.live_photo.hwaccel == 'none' %}selected{% endif %}>关闭（仅 CPU libx264）</option>
+      </select></label>
+      <label>VAAPI 渲染设备<input name="vaapi_device" value="{{ form_config.live_photo.vaapi_device }}"></label>
+      <label>并行 Shot Mark 数<input type="number" min="1" max="8" name="max_parallel_marks" value="{{ form_config.live_photo.max_parallel_marks }}"></label>
       <label>时长（秒）<input type="number" step="0.5" min="1" max="10" name="duration_seconds" value="{{ form_config.live_photo.duration_seconds }}"></label>
       <label>视频高度<input type="number" min="480" max="2160" name="height" value="{{ form_config.live_photo.height }}"></label>
       <label>帧率<input type="number" min="15" max="60" name="fps" value="{{ form_config.live_photo.fps }}"></label>
-      <label>CRF<input type="number" min="0" max="40" name="crf" value="{{ form_config.live_photo.crf }}"></label>
-      <label>编码预设<select name="preset">
+      <label>CRF / 画质基准<input type="number" min="0" max="40" name="crf" value="{{ form_config.live_photo.crf }}"></label>
+      <label>软编预设<select name="preset">
         {% for preset in ['ultrafast','superfast','veryfast','faster','fast','medium','slow'] %}<option {% if form_config.live_photo.preset == preset %}selected{% endif %}>{{ preset }}</option>{% endfor %}
       </select></label>
-      <label>编码线程<input type="number" min="1" max="32" name="video_threads" value="{{ form_config.live_photo.video_threads }}"></label>
+      <label>软编线程<input type="number" min="1" max="32" name="video_threads" value="{{ form_config.live_photo.video_threads }}"></label>
       <label>音频码率<input name="audio_bitrate" value="{{ form_config.live_photo.audio_bitrate }}"></label>
     </div>
   </fieldset>
 
   <fieldset>
-    <legend>原片</legend>
+    <legend>原片保留</legend>
     <label>处理方式<select name="original_action">
-      <option value="archive" {% if form_config.originals.action == 'archive' %}selected{% endif %}>保留后自动清理</option>
+      <option value="archive" {% if form_config.originals.action == 'archive' %}selected{% endif %}>归档后按天数自动清理</option>
       <option value="keep" {% if form_config.originals.action == 'keep' %}selected{% endif %}>保留在输入目录</option>
     </select></label>
     <label>保留天数<input type="number" min="1" max="3650" name="retention_days" value="{{ form_config.originals.retention_days }}"></label>
   </fieldset>
 
   <fieldset>
-    <legend>发布钩子</legend>
-    <label>命令<input name="hook_command" value="{{ form_config.hooks.after_publish|join(' ') }}"></label>
-    <label>超时（秒）<input type="number" min="1" max="3600" name="hook_timeout_seconds" value="{{ form_config.hooks.timeout_seconds }}"></label>
+    <legend>钩子与失败告警</legend>
+    <label>发布后命令（after_publish）<input name="hook_command" value="{{ form_config.hooks.after_publish|join(' ') }}"></label>
+    <label>失败告警命令（on_failure）<input name="on_failure_command" value="{{ form_config.hooks.on_failure|join(' ') }}"></label>
+    <label>失败告警 Webhook URL（POST JSON，可对接 HA / 飞书 / Bark 等）<input name="failure_webhook_url" value="{{ form_config.hooks.failure_webhook_url }}" placeholder="https://..."></label>
+    <label>钩子超时（秒）<input type="number" min="1" max="3600" name="hook_timeout_seconds" value="{{ form_config.hooks.timeout_seconds }}"></label>
   </fieldset>
   <div class="form-actions"><button class="button primary" type="submit">保存设置</button></div>
 </form>
